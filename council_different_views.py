@@ -4,9 +4,15 @@ council_different_views.py
 3-stage LLM Council orchestration with:
 - Optional IDEA 1 / IDEA 2 descriptions (two competing approaches).
 - Random external "what-if" intervention.
-- Local vector store (JSON + cosine similarity) used as a flashback/theoretical context.
-- Double-graph reasoning: two full council runs with different biases (idea1_bias vs idea2_bias),
-  followed by a combined chairman synthesis.
+- Local ChromaDB vector store used as a flashback/theoretical context.
+- Plugin-based invariants (math + coverage + length by default) on Stage 1 answers:
+  * Each answer gets a consistency score.
+  * Obviously bad answers are pruned before Stage 2/3.
+- Flashback-induced doubt:
+  * If many branches are killed by invariants AND we have flashbacks,
+    we trigger a second pass in exploratory mode with a meta-doubt note.
+- Double-graph reasoning: two full council runs with different biases
+  (idea1_bias vs idea2_bias), followed by a combined chairman synthesis.
 
 Main entrypoints:
     async def run_full_council(...)
@@ -30,46 +36,49 @@ import asyncio
 from dataclasses import dataclass, asdict
 from typing import List, Dict, Any, Tuple, Optional
 
+import chromadb
+from chromadb.utils.embedding_functions import OpenAIEmbeddingFunction
+
 from .openrouter import query_models_parallel, query_model
 from .config import COUNCIL_MODELS, CHAIRMAN_MODEL
+from .invariants import run_invariants, InvariantReport
 
 
 # ---------------------------------------------------------------------------
-# Local vector store (simple hash-based embeddings + cosine similarity)
+# Local ChromaDB setup
 # ---------------------------------------------------------------------------
 
-VECTOR_DB_PATH = "council_memory.json"
-EMBED_DIM = 256
+CHROMA_PATH = os.getenv("COUNCIL_CHROMA_PATH", "council_chroma")
+CHROMA_COLLECTION_NAME = os.getenv("COUNCIL_CHROMA_COLLECTION", "council_memory")
+EMBED_MODEL_NAME = os.getenv("COUNCIL_EMBED_MODEL", "text-embedding-3-small")
+
+_chroma_client: Optional[chromadb.PersistentClient] = None
+_chroma_collection = None
 
 
-def _hash_embed(text: str, dim: int = EMBED_DIM) -> List[float]:
+def _get_chroma_collection():
     """
-    Very simple deterministic embedding for local similarity.
+    Lazily initialize and return the Chroma collection used for council memory.
 
-    - Lowercase, split on whitespace.
-    - For each token, hash(token) % dim and increment that dimension.
-
-    This is just for demo; replace with real embeddings if you like.
+    Uses OpenAI embeddings by default. You can swap the embedding function if you like.
     """
-    vec = [0.0] * dim
-    tokens = text.lower().split()
-    for tok in tokens:
-        idx = hash(tok) % dim
-        vec[idx] += 1.0
-    return vec
+    global _chroma_client, _chroma_collection
+    if _chroma_collection is not None:
+        return _chroma_collection
 
+    if _chroma_client is None:
+        _chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
 
-def _cosine(a: List[float], b: List[float]) -> float:
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b):
-        dot += x * y
-        na += x * x
-        nb += y * y
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return dot / (math.sqrt(na) * math.sqrt(nb))
+    embedding_function = OpenAIEmbeddingFunction(
+        api_key=os.getenv("OPENAI_API_KEY"),
+        model_name=EMBED_MODEL_NAME,
+    )
+
+    _chroma_collection = _chroma_client.get_or_create_collection(
+        name=CHROMA_COLLECTION_NAME,
+        embedding_function=embedding_function,
+    )
+    return _chroma_collection
 
 
 @dataclass
@@ -79,91 +88,89 @@ class CouncilMemoryItem:
     final_answer: str
     title: str
     meta_summary: str
-    embedding: List[float]
+    score: float  # similarity score in [0,1] (approx)
 
 
-class LocalVectorStore:
-    def __init__(self, path: str = VECTOR_DB_PATH, dim: int = EMBED_DIM):
-        self.path = path
-        self.dim = dim
-        self.items: List[CouncilMemoryItem] = []
-        self._load()
+def _add_memory_example(
+    user_query: str,
+    final_answer: str,
+    title: str,
+    meta_summary: str,
+) -> CouncilMemoryItem:
+    """
+    Store a council episode in ChromaDB as a document + metadata.
+    """
+    coll = _get_chroma_collection()
+    mem_id = str(uuid.uuid4())
 
-    def _load(self) -> None:
-        if not os.path.exists(self.path):
-            self.items = []
-            return
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            self.items = [
-                CouncilMemoryItem(
-                    id=it["id"],
-                    user_query=it["user_query"],
-                    final_answer=it["final_answer"],
-                    title=it.get("title", ""),
-                    meta_summary=it.get("meta_summary", ""),
-                    embedding=it.get("embedding", []),
-                )
-                for it in raw
-            ]
-        except Exception:
-            self.items = []
+    document = user_query + "\n\n" + final_answer
+    metadata = {
+        "user_query": user_query,
+        "final_answer": final_answer,
+        "title": title,
+        "meta_summary": meta_summary,
+    }
 
-    def _save(self) -> None:
-        try:
-            data = [asdict(it) for it in self.items]
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception:
-            # best-effort, ignore
-            pass
+    coll.add(
+        ids=[mem_id],
+        documents=[document],
+        metadatas=[metadata],
+    )
 
-    def add_example(
-        self,
-        user_query: str,
-        final_answer: str,
-        title: str,
-        meta_summary: str,
-    ) -> CouncilMemoryItem:
-        text_for_embed = user_query + "\n\n" + final_answer
-        emb = _hash_embed(text_for_embed, dim=self.dim)
-        item = CouncilMemoryItem(
-            id=str(uuid.uuid4()),
-            user_query=user_query,
-            final_answer=final_answer,
-            title=title,
-            meta_summary=meta_summary,
-            embedding=emb,
+    # Score is not known at insert time; use 1.0 (max) as a placeholder.
+    return CouncilMemoryItem(
+        id=mem_id,
+        user_query=user_query,
+        final_answer=final_answer,
+        title=title,
+        meta_summary=meta_summary,
+        score=1.0,
+    )
+
+
+def _search_memories(
+    query: str,
+    k: int = 5,
+    min_score: float = 0.2,
+) -> List[CouncilMemoryItem]:
+    """
+    Retrieve similar past episodes from ChromaDB using the query text.
+
+    Assumes cosine distance; converts to similarity via (1 - distance).
+    Filters by min_score.
+    """
+    coll = _get_chroma_collection()
+
+    res = coll.query(
+        query_texts=[query],
+        n_results=k,
+        include=["metadatas", "documents", "distances"],
+    )
+    ids_list = res.get("ids", [[]])[0]
+    metas_list = res.get("metadatas", [[]])[0]
+    distances_list = res.get("distances", [[]])[0]
+
+    items: List[CouncilMemoryItem] = []
+    for mem_id, meta, dist in zip(ids_list, metas_list, distances_list):
+        # For cosine distance in [0,2], similarity ~ 1 - dist/2. For typical configs
+        # often [0,1]. We keep it simple: sim = 1 - dist.
+        sim = 1.0 - float(dist)
+        if sim < min_score:
+            continue
+        items.append(
+            CouncilMemoryItem(
+                id=str(mem_id),
+                user_query=meta.get("user_query", ""),
+                final_answer=meta.get("final_answer", ""),
+                title=meta.get("title", ""),
+                meta_summary=meta.get("meta_summary", ""),
+                score=sim,
+            )
         )
-        self.items.append(item)
-        self._save()
-        return item
 
-    def similarity_search(
-        self,
-        query: str,
-        k: int = 5,
-        min_score: float = 0.2,
-    ) -> List[CouncilMemoryItem]:
-        if not self.items:
-            return []
-        q_emb = _hash_embed(query, dim=self.dim)
-
-        scored = []
-        for it in self.items:
-            if not it.embedding:
-                continue
-            s = _cosine(q_emb, it.embedding)
-            if s >= min_score:
-                scored.append((s, it))
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [it for s, it in scored[:k]]
-
-
-# Global store instance
-_VECTOR_STORE = LocalVectorStore()
+    # Already returned in descending similarity, but sort just in case.
+    items.sort(key=lambda it: it.score, reverse=True)
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -226,19 +233,14 @@ async def stage1_collect_responses(
     idea2_description: Optional[str] = None,
     retrieved_memories: Optional[List[CouncilMemoryItem]] = None,
     mode: str = "balanced",
+    meta_doubt_note: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council models.
 
-    Args:
-        user_query: The user's question
-        idea1_description: Optional high-level description of IDEA 1
-        idea2_description: Optional high-level description of IDEA 2
-        retrieved_memories: Optional flashbacks from vector store
-        mode: reasoning mode (balanced, idea1_bias, idea2_bias, risk_averse, exploratory)
-
-    Returns:
-        List of dicts with 'model' and 'response' keys
+    meta_doubt_note:
+        Optional meta-critique text injected if this is a second pass
+        triggered by flashback-induced doubt.
     """
     memory_block = ""
     if retrieved_memories:
@@ -266,9 +268,20 @@ async def stage1_collect_responses(
         )
         ideas_block = "\n".join(ideas_block_lines)
 
+    doubt_block = ""
+    if meta_doubt_note:
+        doubt_block = (
+            "META DOUBT NOTE:\n"
+            "The previous reasoning pass showed local inconsistencies. "
+            "Use the following meta-critique as a hint to explore alternative paths:\n"
+            f"{meta_doubt_note}\n"
+        )
+
     mode_block = _mode_instructions(mode)
 
     prompt_parts = [mode_block]
+    if doubt_block:
+        prompt_parts.append(doubt_block)
     if memory_block:
         prompt_parts.append(memory_block)
     if ideas_block:
@@ -299,6 +312,47 @@ async def stage1_collect_responses(
 
 
 # ---------------------------------------------------------------------------
+# Invariants scoring for Stage 1 (generic, plugin-based)
+# ---------------------------------------------------------------------------
+
+def _score_stage1_invariants(
+    user_query: str,
+    stage1_results: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], float]:
+    """
+    Run the generic invariant engine on each Stage 1 answer.
+
+    - Adds to each entry:
+        r["invariant_ok"]        : bool
+        r["invariant_score"]     : float in [0,1]
+        r["invariant_violations"]: list of {name, message, severity}
+    - Returns:
+        (annotated_results, bad_ratio) where bad_ratio is the fraction of
+        answers with invariant_ok == False.
+    """
+    if not stage1_results:
+        return stage1_results, 0.0
+
+    bad = 0
+    total = len(stage1_results)
+
+    for r in stage1_results:
+        ans = r.get("response", "")
+        report: InvariantReport = run_invariants(user_query, ans)
+        r["invariant_ok"] = report.ok
+        r["invariant_score"] = report.score
+        r["invariant_violations"] = [
+            {"name": v.name, "message": v.message, "severity": v.severity}
+            for v in report.violations
+        ]
+        if not report.ok:
+            bad += 1
+
+    bad_ratio = bad / total if total > 0 else 0.0
+    return stage1_results, bad_ratio
+
+
+# ---------------------------------------------------------------------------
 # Stage 2: Rankings
 # ---------------------------------------------------------------------------
 
@@ -306,11 +360,7 @@ def parse_ranking_from_text(ranking_text: str) -> List[str]:
     """
     Parse the FINAL RANKING section from the model's response.
 
-    Args:
-        ranking_text: The full text response from the model
-
-    Returns:
-        List of response labels in ranked order (e.g. ["Response C", "Response A", ...])
+    Returns list of response labels in ranked order.
     """
     import re
 
@@ -338,13 +388,6 @@ def calculate_aggregate_rankings(
 ) -> List[Dict[str, Any]]:
     """
     Calculate aggregate rankings across all models.
-
-    Args:
-        stage2_results: Rankings from each model
-        label_to_model: Mapping from anonymous labels to model names
-
-    Returns:
-        List of dicts with model name and average rank, sorted best to worst
     """
     from collections import defaultdict
 
@@ -381,19 +424,10 @@ async def stage2_collect_rankings(
     idea1_description: Optional[str] = None,
     idea2_description: Optional[str] = None,
     mode: str = "balanced",
+    meta_doubt_note: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
     Stage 2: Each model ranks the anonymized responses.
-
-    Args:
-        user_query: The original user query
-        stage1_results: Results from Stage 1
-        idea1_description: Optional IDEA 1 description
-        idea2_description: Optional IDEA 2 description
-        mode: reasoning mode
-
-    Returns:
-        Tuple of (rankings list, label_to_model mapping)
     """
     labels = [chr(65 + i) for i in range(len(stage1_results))]
     label_to_model = {
@@ -421,10 +455,19 @@ async def stage2_collect_rankings(
         )
         ideas_block = "\n".join(lines)
 
+    doubt_block = ""
+    if meta_doubt_note:
+        doubt_block = (
+            "META DOUBT NOTE:\n"
+            "A previous reasoning pass showed local inconsistencies. "
+            "Use the following meta-critique to sharpen your evaluation:\n"
+            f"{meta_doubt_note}\n\n"
+        )
+
     mode_block = _mode_instructions(mode)
 
     ranking_prompt = f"""{mode_block}
-You are evaluating different responses to the following question:
+{doubt_block}You are evaluating different responses to the following question:
 
 Question: {user_query}
 
@@ -476,21 +519,10 @@ async def stage3_synthesize_final(
     idea2_description: Optional[str] = None,
     retrieved_memories: Optional[List[CouncilMemoryItem]] = None,
     mode: str = "balanced",
+    meta_doubt_note: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
-
-    Args:
-        user_query: The original user query
-        stage1_results: Individual model responses from Stage 1
-        stage2_results: Rankings from Stage 2
-        idea1_description: Optional IDEA 1 description
-        idea2_description: Optional IDEA 2 description
-        retrieved_memories: optional flashback memory items
-        mode: reasoning mode
-
-    Returns:
-        Dict with 'model' and 'response' keys
     """
     stage1_text = "\n\n".join(
         [
@@ -526,10 +558,19 @@ async def stage3_synthesize_final(
             lines.append(f"- IDEA 2: {idea2_description}")
         ideas_block = "\n".join(lines) + "\n\n"
 
+    doubt_block = ""
+    if meta_doubt_note:
+        doubt_block = (
+            "META DOUBT NOTE:\n"
+            "The current council run was triggered after detecting local inconsistencies "
+            "in a previous pass. Use the following meta-critique to refine your synthesis:\n"
+            f"{meta_doubt_note}\n\n"
+        )
+
     mode_block = _mode_instructions(mode)
 
     chairman_prompt = f"""{mode_block}
-{memory_block}{ideas_block}You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+{doubt_block}{memory_block}{ideas_block}You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
 
 Original Question: {user_query}
 
@@ -545,6 +586,7 @@ Your task as Chairman is to synthesize all of this information into a single, co
 - Any patterns of agreement or disagreement
 - The two high-level ideas (if any) and how they may be combined or adjudicated
 - The mode specification above (e.g., risk-averse vs exploratory)
+- The meta-doubt note (if present), which indicates where earlier reasoning may have gone wrong
 
 Provide a clear, well-reasoned final answer that represents the council's collective wisdom:
 """
@@ -645,58 +687,62 @@ Respond with 1-3 sentences at most.
 
 
 # ---------------------------------------------------------------------------
-# Full single-graph pipeline
+# Internal: run a single council pass (no doubt logic here)
 # ---------------------------------------------------------------------------
 
-async def run_full_council(
+async def _run_council_pass(
     user_query: str,
-    idea1_description: Optional[str] = None,
-    idea2_description: Optional[str] = None,
-    mode: str = "balanced",
+    idea1_description: Optional[str],
+    idea2_description: Optional[str],
+    mode: str,
+    retrieved_memories: List[CouncilMemoryItem],
+    meta_doubt_note: Optional[str],
+    store_result: bool,
 ) -> Tuple[List, List, Dict, Dict]:
     """
-    Run the complete 3-stage council process, with optional IDEA 1 / IDEA 2 context
-    and vector-store flashback integration.
-
-    Args:
-        user_query: The user's question
-        idea1_description: Optional description of IDEA 1
-        idea2_description: Optional description of IDEA 2
-        mode: reasoning mode ("balanced", "idea1_bias", "idea2_bias", etc.)
-
-    Returns:
-        (stage1_results, stage2_results, stage3_result, metadata)
+    Internal helper: run a single 3-stage council pipeline with:
+    - given mode
+    - fixed retrieved_memories
+    - optional meta_doubt_note
+    - optional storage into ChromaDB
     """
-    # 0. Retrieve similar past episodes
-    retrieved_memories = _VECTOR_STORE.similarity_search(
-        user_query, k=3, min_score=0.25
-    )
-
     # Stage 1
-    stage1_results = await stage1_collect_responses(
+    stage1_results_raw = await stage1_collect_responses(
         user_query=user_query,
         idea1_description=idea1_description,
         idea2_description=idea2_description,
         retrieved_memories=retrieved_memories,
         mode=mode,
+        meta_doubt_note=meta_doubt_note,
     )
 
-    if not stage1_results:
+    if not stage1_results_raw:
         return [], [], {
             "model": "error",
             "response": "All models failed to respond. Please try again.",
         }, {}
 
-    # Optional: random what-if
-    what_if_info = await maybe_random_what_if(user_query, stage1_results)
+    # Invariant scoring
+    stage1_annotated, bad_ratio = _score_stage1_invariants(
+        user_query, stage1_results_raw
+    )
+
+    # Prune obviously bad answers, but never drop *all* branches
+    live_stage1 = [r for r in stage1_annotated if r.get("invariant_ok", True)]
+    if not live_stage1:
+        live_stage1 = stage1_annotated
+
+    # Optional: random what-if, based on pruned answers
+    what_if_info = await maybe_random_what_if(user_query, live_stage1)
 
     # Stage 2
     stage2_results, label_to_model = await stage2_collect_rankings(
         user_query=user_query,
-        stage1_results=stage1_results,
+        stage1_results=live_stage1,
         idea1_description=idea1_description,
         idea2_description=idea2_description,
         mode=mode,
+        meta_doubt_note=meta_doubt_note,
     )
 
     aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
@@ -704,12 +750,13 @@ async def run_full_council(
     # Stage 3
     stage3_result = await stage3_synthesize_final(
         user_query=user_query,
-        stage1_results=stage1_results,
+        stage1_results=live_stage1,
         stage2_results=stage2_results,
         idea1_description=idea1_description,
         idea2_description=idea2_description,
         retrieved_memories=retrieved_memories,
         mode=mode,
+        meta_doubt_note=meta_doubt_note,
     )
 
     final_answer_text = stage3_result.get("response", "")
@@ -725,23 +772,180 @@ async def run_full_council(
         f"{', '.join([m['model'] for m in aggregate_rankings[:2]])}"
     )
 
-    stored_item = _VECTOR_STORE.add_example(
-        user_query=user_query,
-        final_answer=final_answer_text,
-        title=title,
-        meta_summary=meta_summary,
-    )
+    stored_item_id = None
+    if store_result:
+        stored_item = _add_memory_example(
+            user_query=user_query,
+            final_answer=final_answer_text,
+            title=title,
+            meta_summary=meta_summary,
+        )
+        stored_item_id = stored_item.id
 
     metadata: Dict[str, Any] = {
         "label_to_model": label_to_model,
         "aggregate_rankings": aggregate_rankings,
         "retrieved_memories": [asdict(it) for it in retrieved_memories],
-        "stored_item_id": stored_item.id,
+        "stored_item_id": stored_item_id,
         "what_if": what_if_info,
         "mode": mode,
+        "invariants": {
+            "bad_ratio": bad_ratio,
+            "total_answers": len(stage1_results_raw),
+            "pruned_answers": len(stage1_results_raw) - len(live_stage1),
+        },
+        # raw stage1, including invariant annotations
+        "stage1_raw": stage1_results_raw,
+        "meta_doubt_note": meta_doubt_note,
     }
 
-    return stage1_results, stage2_results, stage3_result, metadata
+    return live_stage1, stage2_results, stage3_result, metadata
+
+
+# ---------------------------------------------------------------------------
+# Full single-graph pipeline with flashback-induced doubt
+# ---------------------------------------------------------------------------
+
+async def run_full_council(
+    user_query: str,
+    idea1_description: Optional[str] = None,
+    idea2_description: Optional[str] = None,
+    mode: str = "balanced",
+) -> Tuple[List, List, Dict, Dict]:
+    """
+    Run the complete 3-stage council process with:
+    - ChromaDB flashbacks
+    - Plugin-based invariants
+    - Flashback-induced doubt (second pass in exploratory mode when needed)
+
+    Behavior:
+    1. Retrieve flashbacks from Chroma using user_query.
+    2. Run a first pass with the requested mode.
+    3. If many branches fail invariants AND flashbacks exist, build a meta-doubt note
+       and run a second pass in mode='exploratory'.
+    4. Store only the final pass in Chroma (by default).
+    5. Return the final pass as the main result, with the first pass stored in metadata.
+    """
+    # 0. Retrieve similar past episodes
+    retrieved_memories = _search_memories(user_query, k=3, min_score=0.25)
+    flashbacks_present = bool(retrieved_memories)
+
+    # 1. First pass (no doubt note, do NOT store yet)
+    s1_first, s2_first, s3_first, meta_first = await _run_council_pass(
+        user_query=user_query,
+        idea1_description=idea1_description,
+        idea2_description=idea2_description,
+        mode=mode,
+        retrieved_memories=retrieved_memories,
+        meta_doubt_note=None,
+        store_result=False,
+    )
+
+    # If first pass fails entirely, just return that
+    if meta_first.get("label_to_model") is None and s3_first.get("model") == "error":
+        return s1_first, s2_first, s3_first, {
+            **meta_first,
+            "doubt": {"used": False, "reason": "first_pass_error"},
+        }
+
+    inv_meta = meta_first.get("invariants", {}) or {}
+    bad_ratio = inv_meta.get("bad_ratio", 0.0)
+
+    # Heuristic: trigger doubt if >= 50% of branches failed invariants
+    use_doubt = (bad_ratio >= 0.5) and flashbacks_present
+
+    if not use_doubt:
+        # Store first pass final answer and return it
+        final_text = s3_first.get("response", "")
+
+        try:
+            title = await generate_conversation_title(user_query)
+        except Exception:
+            title = "Council Session"
+
+        meta_summary = (
+            f"Mode={mode}; top model(s)="
+            f"{', '.join([m['model'] for m in meta_first.get('aggregate_rankings', [])[:2]])}"
+        )
+
+        stored_item = _add_memory_example(
+            user_query=user_query,
+            final_answer=final_text,
+            title=title,
+            meta_summary=meta_summary,
+        )
+
+        meta_final = {
+            **meta_first,
+            "stored_item_id": stored_item.id,
+            "doubt": {
+                "used": False,
+                "reason": "invariants_ok_or_no_flashbacks",
+            },
+            "first_pass": None,  # no second pass, so first == final
+        }
+
+        return s1_first, s2_first, s3_first, meta_final
+
+    # 2. Build meta-doubt note summarizing first pass issues
+    lines: List[str] = []
+    lines.append(
+        f"In the previous council pass, about {bad_ratio:.2f} of the branches "
+        "failed local consistency invariants (math, coverage, length)."
+    )
+
+    # Sample a few violations from stage1_raw
+    raw_stage = meta_first.get("stage1_raw", []) or []
+    sample_violations = []
+    for r in raw_stage:
+        invs = r.get("invariant_violations", []) or []
+        for v in invs:
+            sample_violations.append(
+                f"Model {r.get('model')} violated {v.get('name')}: {v.get('message')}"
+            )
+        if len(sample_violations) >= 5:
+            break
+
+    if sample_violations:
+        lines.append("Examples of detected inconsistencies:")
+        for v in sample_violations[:5]:
+            lines.append(f"- {v}")
+
+    if retrieved_memories:
+        lines.append(
+            "There are also relevant past council episodes that may suggest alternative patterns or solutions."
+        )
+
+    meta_doubt_note = "\n".join(lines)
+
+    # 3. Second pass in exploratory mode, using the same flashbacks
+    s1_second, s2_second, s3_second, meta_second = await _run_council_pass(
+        user_query=user_query,
+        idea1_description=idea1_description,
+        idea2_description=idea2_description,
+        mode="exploratory",
+        retrieved_memories=retrieved_memories,
+        meta_doubt_note=meta_doubt_note,
+        store_result=True,  # store the final pass
+    )
+
+    # Merge metadata: second pass is main, but keep first pass context
+    meta_final = {
+        **meta_second,
+        "doubt": {
+            "used": True,
+            "reason": "high_bad_ratio_and_flashbacks",
+            "bad_ratio_first_pass": bad_ratio,
+        },
+        "first_pass": {
+            "stage1": s1_first,
+            "stage2": s2_first,
+            "stage3": s3_first,
+            "meta": meta_first,
+        },
+    }
+
+    return s1_second, s2_second, s3_second, meta_final
 
 
 # ---------------------------------------------------------------------------
@@ -752,8 +956,6 @@ def _disagreement_score(aggregate_rankings: List[Dict[str, Any]]) -> float:
     """
     Compute a simple disagreement / spread metric from aggregate rankings.
     Larger value means more spread across models.
-
-    We just take the standard deviation of average_rank.
     """
     if not aggregate_rankings:
         return 0.0
@@ -774,6 +976,10 @@ async def run_double_graph_council(
     - Graph 1: mode="idea1_bias" (risk-averse / conservative, leaning IDEA 1).
     - Graph 2: mode="idea2_bias" (exploratory / creative, leaning IDEA 2).
 
+    Each graph internally:
+    - Retrieves flashbacks from Chroma.
+    - Runs invariants and possibly triggers flashback-induced doubt reruns.
+
     Returns:
         graph1_bundle: {
             "stage1": ...,
@@ -788,7 +994,6 @@ async def run_double_graph_council(
             "meta": { ...summary of both graphs... }
         }
     """
-    # Run both councils concurrently
     modes = ["idea1_bias", "idea2_bias"]
     (s1_g1, s2_g1, s3_g1, meta_g1), (s1_g2, s2_g2, s3_g2, meta_g2) = await asyncio.gather(
         run_full_council(
@@ -818,11 +1023,9 @@ async def run_double_graph_council(
         "meta": meta_g2,
     }
 
-    # Compute simple disagreement scores
     disag1 = _disagreement_score(meta_g1.get("aggregate_rankings", []))
     disag2 = _disagreement_score(meta_g2.get("aggregate_rankings", []))
 
-    # Build combined synthesis prompt
     g1_answer = s3_g1.get("response", "")
     g2_answer = s3_g2.get("response", "")
 

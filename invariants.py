@@ -1,24 +1,27 @@
 """
-Local consistency priors / invariants.
+invariants.py
 
-This module provides a robust math invariant checker:
+Pluggable local consistency priors ("invariants") used to evaluate
+LLM answers relative to a user query.
 
-- Safe AST-based evaluation for arithmetic expressions (no eval).
-- Supports +, -, *, /, //, %, **, parentheses, floats, negatives.
-- Extracts candidate expressions from the user query.
-- Extracts numeric values from the LLM answer.
-- Compares them with configurable tolerance.
-- Can either correct the answer or just annotate discrepancies.
+Key ideas:
+- Invariants are small, modular components (classes) implementing:
+    run(user_query, answer) -> (score, [violations])
+- run_invariants(...) just loops over a list of invariants and
+  combines their scores by weights. No hardcoded branching.
+- Default invariants:
+    - MathInvariant      : checks simple arithmetic consistency
+    - CoverageInvariant  : checks that key query terms appear in answer
+    - LengthInvariant    : checks that answer length is not absurdly short
 
-Public entrypoints used by the rest of the system:
-- try_eval_simple_math(expr: str) -> Optional[float]
-- math_invariant_check(user_query: str, llm_answer: str, config: MathInvariantConfig=...) -> str
-
-Internally, you can also reuse:
-- safe_eval_math_expression
-- extract_math_expressions
-- extract_numbers_from_text
-- approximately_equal
+Public API:
+- InvariantViolation
+- InvariantReport
+- BaseInvariant (for extension)
+- MathInvariant, CoverageInvariant, LengthInvariant
+- run_invariants(user_query, answer, invariants=None, ok_threshold=0.6)
+- try_eval_simple_math(expr)
+- math_invariant_check(user_query, answer)  (compat helper)
 """
 
 from __future__ import annotations
@@ -27,104 +30,124 @@ import ast
 import math
 import re
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import List, Tuple, Optional, Sequence
 
 
 # ---------------------------------------------------------------------------
-# Config
+# Data structures
 # ---------------------------------------------------------------------------
 
 @dataclass
-class MathInvariantConfig:
-    # Maximum relative/absolute difference allowed to still consider equal
-    tol_abs: float = 1e-9
-    tol_rel: float = 1e-6
-    # If True, we overwrite the model's answer with a corrected result.
-    # If False, we keep the model answer and just append a clarification.
-    enforce_correction: bool = True
-    # Max number of candidate expressions to check from the user query
-    max_expressions: int = 3
+class InvariantViolation:
+    name: str        # e.g. "math", "coverage", "length"
+    message: str
+    severity: float  # 0..1 (1 = very severe)
 
 
-DEFAULT_MATH_CONFIG = MathInvariantConfig()
+@dataclass
+class InvariantReport:
+    ok: bool         # score >= ok_threshold
+    score: float     # 0..1 (1 = fully consistent)
+    violations: List[InvariantViolation]
 
 
 # ---------------------------------------------------------------------------
-# Safe math evaluation (no eval)
+# Base class for invariants
 # ---------------------------------------------------------------------------
 
-_ALLOWED_BINOPS = {
-    ast.Add: lambda a, b: a + b,
-    ast.Sub: lambda a, b: a - b,
-    ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b,
-    ast.FloorDiv: lambda a, b: a // b,
-    ast.Mod: lambda a, b: a % b,
-    ast.Pow: lambda a, b: a ** b,
-}
-
-_ALLOWED_UNARYOPS = {
-    ast.UAdd: lambda a: +a,
-    ast.USub: lambda a: -a,
-}
-
-
-class SafeMathEval(ast.NodeVisitor):
+class BaseInvariant:
     """
-    AST visitor that evaluates arithmetic expressions in a safe subset:
-    - Numbers (int, float)
-    - Unary +/-
-    - Binary ops +, -, *, /, //, %, **
-    - Parentheses
+    Base class for an invariant.
+
+    Subclasses must implement:
+        run(self, user_query, answer) -> (score, [InvariantViolation])
+
+    Conventions:
+    - score is in [0, 1], where 1 = perfect, 0 = totally violated.
+    - violations is empty when there is nothing to complain about.
     """
 
-    def visit(self, node):  # type: ignore[override]
-        if isinstance(node, ast.Expression):
-            return self.visit(node.body)
-        if isinstance(node, ast.Constant):  # Python 3.8+
-            if isinstance(node.value, (int, float)):
-                return float(node.value)
-            raise ValueError(f"Unsupported constant type: {type(node.value)}")
-        if isinstance(node, ast.Num):  # older Python versions
-            return float(node.n)
-        if isinstance(node, ast.UnaryOp):
-            return self._eval_unary(node)
-        if isinstance(node, ast.BinOp):
-            return self._eval_binop(node)
+    def __init__(self, name: str, weight: float = 1.0, enabled: bool = True):
+        self.name = name
+        self.weight = float(weight)
+        self.enabled = bool(enabled)
 
-        raise ValueError(f"Unsupported AST node type: {type(node).__name__}")
-
-    def _eval_unary(self, node: ast.UnaryOp) -> float:
-        op_type = type(node.op)
-        if op_type not in _ALLOWED_UNARYOPS:
-            raise ValueError(f"Unsupported unary op: {op_type}")
-        operand = self.visit(node.operand)
-        return _ALLOWED_UNARYOPS[op_type](operand)
-
-    def _eval_binop(self, node: ast.BinOp) -> float:
-        op_type = type(node.op)
-        if op_type not in _ALLOWED_BINOPS:
-            raise ValueError(f"Unsupported bin op: {op_type}")
-        left = self.visit(node.left)
-        right = self.visit(node.right)
-        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
-            raise ZeroDivisionError("Division by zero in expression")
-        return _ALLOWED_BINOPS[op_type](left, right)
+    def run(self, user_query: str, answer: str) -> Tuple[float, List[InvariantViolation]]:
+        raise NotImplementedError
 
 
-def safe_eval_math_expression(expr: str) -> Optional[float]:
+# ---------------------------------------------------------------------------
+# Math support (used by MathInvariant + helpers)
+# ---------------------------------------------------------------------------
+
+def _approximately_equal(a: float, b: float, tol_abs: float, tol_rel: float) -> bool:
+    if abs(a - b) <= tol_abs:
+        return True
+    denom = max(abs(a), abs(b), 1.0)
+    if abs(a - b) / denom <= tol_rel:
+        return True
+    return False
+
+
+def _safe_eval_math_expression(expr: str) -> Optional[float]:
     """
     Safely evaluate a math expression using a restricted AST-based evaluator.
-
     Supported:
-      - +, -, *, /, //, %, **
-      - Parentheses
-      - Unary +/-
-      - Ints and floats
-
-    Returns:
-      float result or None if parsing/evaluation fails.
+        - numbers (int/float)
+        - unary +/- 
+        - binary ops +, -, *, /, //, %, **
+        - parentheses
     """
+
+    class SafeMathEval(ast.NodeVisitor):
+        def visit(self, node):  # type: ignore[override]
+            if isinstance(node, ast.Expression):
+                return self.visit(node.body)
+            if isinstance(node, ast.Constant):  # py3.8+
+                if isinstance(node.value, (int, float)):
+                    return float(node.value)
+                raise ValueError(f"Unsupported constant type: {type(node.value)}")
+            if isinstance(node, ast.Num):  # older versions
+                return float(node.n)
+            if isinstance(node, ast.UnaryOp):
+                return self._eval_unary(node)
+            if isinstance(node, ast.BinOp):
+                return self._eval_binop(node)
+            raise ValueError(f"Unsupported node type: {type(node).__name__}")
+
+        def _eval_unary(self, node: ast.UnaryOp) -> float:
+            if isinstance(node.op, ast.UAdd):
+                return +self.visit(node.operand)
+            if isinstance(node.op, ast.USub):
+                return -self.visit(node.operand)
+            raise ValueError(f"Unsupported unary op: {type(node.op)}")
+
+        def _eval_binop(self, node: ast.BinOp) -> float:
+            left = self.visit(node.left)
+            right = self.visit(node.right)
+            op = node.op
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Sub):
+                return left - right
+            if isinstance(op, ast.Mult):
+                return left * right
+            if isinstance(op, ast.Div):
+                if right == 0:
+                    raise ZeroDivisionError("division by zero")
+                return left / right
+            if isinstance(op, ast.FloorDiv):
+                if right == 0:
+                    raise ZeroDivisionError("division by zero")
+                return left // right
+            if isinstance(op, ast.Mod):
+                if right == 0:
+                    raise ZeroDivisionError("mod by zero")
+                return left % right
+            if isinstance(op, ast.Pow):
+                return left ** right
+            raise ValueError(f"Unsupported binary op: {type(op)}")
+
     expr = expr.strip()
     if not expr:
         return None
@@ -138,23 +161,11 @@ def safe_eval_math_expression(expr: str) -> Optional[float]:
         return None
 
 
-# ---------------------------------------------------------------------------
-# Expression & number extraction
-# ---------------------------------------------------------------------------
-
-_EXPR_PATTERN = re.compile(r"[0-9\.\s\+\-\*\/\(\)]+")  # rough pattern for arithmetic spans
+_MATH_EXPR_PATTERN = re.compile(r"[0-9\.\s\+\-\*\/\(\)]+")
 
 
-def extract_math_expressions(text: str, max_expressions: int = 3) -> List[str]:
-    """
-    Extract candidate arithmetic expressions from arbitrary text.
-
-    Heuristic:
-    - Find spans of digits/operators/parentheses.
-    - Filter out strings without at least one operator.
-    - Return up to `max_expressions` unique expressions (longest first).
-    """
-    candidates = _EXPR_PATTERN.findall(text)
+def _extract_math_expressions(text: str, max_expressions: int = 3) -> List[str]:
+    candidates = _MATH_EXPR_PATTERN.findall(text)
     cleaned: List[str] = []
 
     for c in candidates:
@@ -165,7 +176,6 @@ def extract_math_expressions(text: str, max_expressions: int = 3) -> List[str]:
             continue
         cleaned.append(c_stripped)
 
-    # dedupe
     unique: List[str] = []
     seen = set()
     for c in cleaned:
@@ -173,15 +183,11 @@ def extract_math_expressions(text: str, max_expressions: int = 3) -> List[str]:
             seen.add(c)
             unique.append(c)
 
-    # longest first
     unique.sort(key=len, reverse=True)
     return unique[:max_expressions]
 
 
-def extract_numbers_from_text(text: str) -> List[float]:
-    """
-    Extract numeric values (ints/floats) from text.
-    """
+def _extract_numbers_from_text(text: str) -> List[float]:
     nums = re.findall(r"-?\d+(?:\.\d+)?", text)
     out: List[float] = []
     for n in nums:
@@ -192,106 +198,285 @@ def extract_numbers_from_text(text: str) -> List[float]:
     return out
 
 
-def approximately_equal(a: float, b: float, cfg: MathInvariantConfig) -> bool:
+# ---------------------------------------------------------------------------
+# Concrete invariants
+# ---------------------------------------------------------------------------
+
+class MathInvariant(BaseInvariant):
     """
-    Check approximate equality with absolute and relative tolerance.
+    Checks whether simple arithmetic expressions in the query are respected
+    by numerical content in the answer.
+
+    This is deliberately narrow, but parametric:
+    - max_expressions
+    - tol_abs / tol_rel
     """
-    if abs(a - b) <= cfg.tol_abs:
-        return True
-    denom = max(abs(a), abs(b), 1.0)
-    if abs(a - b) / denom <= cfg.tol_rel:
-        return True
-    return False
+
+    def __init__(
+        self,
+        max_expressions: int = 3,
+        tol_abs: float = 1e-9,
+        tol_rel: float = 1e-6,
+        weight: float = 0.4,
+        enabled: bool = True,
+    ):
+        super().__init__(name="math", weight=weight, enabled=enabled)
+        self.max_expressions = max_expressions
+        self.tol_abs = tol_abs
+        self.tol_rel = tol_rel
+
+    def run(self, user_query: str, answer: str) -> Tuple[float, List[InvariantViolation]]:
+        exprs = _extract_math_expressions(user_query, max_expressions=self.max_expressions)
+        if not exprs:
+            # no obvious arithmetic in query
+            return 1.0, []
+
+        targets: List[float] = []
+        for e in exprs:
+            v = _safe_eval_math_expression(e)
+            if v is not None and not math.isnan(v) and not math.isinf(v):
+                targets.append(v)
+
+        if not targets:
+            # couldn't evaluate anything, don't penalize
+            return 1.0, []
+
+        nums = _extract_numbers_from_text(answer)
+        violations: List[InvariantViolation] = []
+
+        if not nums:
+            violations.append(
+                InvariantViolation(
+                    name=self.name,
+                    message="Query contains arithmetic expressions, but the answer contains no numeric values.",
+                    severity=0.7,
+                )
+            )
+            return 0.0, violations
+
+        mismatches = 0
+        total_pairs = min(len(targets), len(nums))
+        for t_val, a_val in zip(targets, nums):
+            if not _approximately_equal(t_val, a_val, self.tol_abs, self.tol_rel):
+                mismatches += 1
+                violations.append(
+                    InvariantViolation(
+                        name=self.name,
+                        message=f"Expected ≈ {t_val} from query, but answer contains {a_val}.",
+                        severity=0.6,
+                    )
+                )
+
+        if total_pairs == 0:
+            return 1.0, violations
+
+        mismatch_ratio = mismatches / total_pairs
+        score = max(0.0, 1.0 - mismatch_ratio)
+        return score, violations
+
+
+# Tiny stopword set – but you can override via constructor
+_DEFAULT_STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "if", "then", "else",
+    "when", "what", "why", "how", "is", "are", "was", "were",
+    "of", "in", "on", "for", "to", "from", "with", "about",
+    "as", "at", "by", "it", "this", "that", "these", "those",
+    "i", "you", "he", "she", "they", "we", "do", "does", "did",
+    "be", "have", "has", "had", "can", "could", "would",
+    "should", "may", "might", "will", "shall",
+}
+
+
+def _tokenize(text: str) -> List[str]:
+    return re.findall(r"[a-zA-Z0-9]+", text.lower())
+
+
+class CoverageInvariant(BaseInvariant):
+    """
+    Heuristic: important content words from query should appear in answer.
+
+    - min_token_len: ignore very short tokens
+    - stopwords: ignore generic words
+    - low_coverage_threshold: below this, we create a violation
+    """
+
+    def __init__(
+        self,
+        min_token_len: int = 4,
+        stopwords: Optional[set[str]] = None,
+        low_coverage_threshold: float = 0.4,
+        weight: float = 0.35,
+        enabled: bool = True,
+    ):
+        super().__init__(name="coverage", weight=weight, enabled=enabled)
+        self.min_token_len = min_token_len
+        self.stopwords = stopwords if stopwords is not None else _DEFAULT_STOPWORDS
+        self.low_coverage_threshold = low_coverage_threshold
+
+    def run(self, user_query: str, answer: str) -> Tuple[float, List[InvariantViolation]]:
+        q_tokens = _tokenize(user_query)
+        a_text = answer.lower()
+
+        content_tokens = [
+            t for t in q_tokens
+            if len(t) >= self.min_token_len and t not in self.stopwords
+        ]
+        if not content_tokens:
+            return 1.0, []
+
+        uniq_content = list(set(content_tokens))
+        matched = 0
+        for t in uniq_content:
+            if t in a_text:
+                matched += 1
+
+        coverage_ratio = matched / len(uniq_content)
+        score = coverage_ratio
+        violations: List[InvariantViolation] = []
+
+        if coverage_ratio < self.low_coverage_threshold:
+            violations.append(
+                InvariantViolation(
+                    name=self.name,
+                    message=(
+                        f"Low coverage of key query terms "
+                        f"({matched}/{len(uniq_content)} content tokens mentioned)."
+                    ),
+                    severity=0.5,
+                )
+            )
+
+        return score, violations
+
+
+class LengthInvariant(BaseInvariant):
+    """
+    Simple length sanity check.
+
+    - query_len_threshold: only enforce if query is at least this many tokens.
+    - min_ratio: answer tokens >= min_ratio * query_tokens.
+    - min_abs: answer tokens >= min_abs (floor).
+    """
+
+    def __init__(
+        self,
+        query_len_threshold: int = 8,
+        min_ratio: float = 0.4,
+        min_abs: int = 5,
+        weight: float = 0.25,
+        enabled: bool = True,
+    ):
+        super().__init__(name="length", weight=weight, enabled=enabled)
+        self.query_len_threshold = query_len_threshold
+        self.min_ratio = min_ratio
+        self.min_abs = min_abs
+
+    def run(self, user_query: str, answer: str) -> Tuple[float, List[InvariantViolation]]:
+        q_tokens = _tokenize(user_query)
+        a_tokens = _tokenize(answer)
+
+        q_len = len(q_tokens)
+        a_len = len(a_tokens)
+
+        if q_len < self.query_len_threshold:
+            return 1.0, []
+
+        expected_min = max(self.min_abs, int(self.min_ratio * q_len))
+        if a_len >= expected_min:
+            return 1.0, []
+
+        score = max(0.0, a_len / max(expected_min, 1))
+        violations = [
+            InvariantViolation(
+                name=self.name,
+                message=(
+                    f"Answer is very short relative to query "
+                    f"({a_len} tokens vs expected >= {expected_min})."
+                ),
+                severity=0.4,
+            )
+        ]
+        return score, violations
 
 
 # ---------------------------------------------------------------------------
-# Public API: try_eval_simple_math & math_invariant_check
+# Default invariant set & runner
+# ---------------------------------------------------------------------------
+
+DEFAULT_INVARIANTS: List[BaseInvariant] = [
+    MathInvariant(),
+    CoverageInvariant(),
+    LengthInvariant(),
+]
+
+
+def run_invariants(
+    user_query: str,
+    answer: str,
+    invariants: Optional[Sequence[BaseInvariant]] = None,
+    ok_threshold: float = 0.6,
+) -> InvariantReport:
+    """
+    Run a list of invariants and combine their scores.
+
+    Args:
+        user_query: original question
+        answer: LLM answer to evaluate
+        invariants: Optional sequence of BaseInvariant instances. If None,
+                    uses DEFAULT_INVARIANTS.
+        ok_threshold: final score threshold for considering the answer "ok".
+
+    Returns:
+        InvariantReport(ok, score, violations)
+    """
+    invs = list(invariants) if invariants is not None else DEFAULT_INVARIANTS
+
+    total_weight = 0.0
+    weighted_score = 0.0
+    all_violations: List[InvariantViolation] = []
+
+    for inv in invs:
+        if not inv.enabled or inv.weight <= 0.0:
+            continue
+        score, violations = inv.run(user_query, answer)
+        weighted_score += inv.weight * max(0.0, min(1.0, score))
+        total_weight += inv.weight
+        all_violations.extend(violations)
+
+    if total_weight == 0.0:
+        # no invariants enabled – treat as ok
+        return InvariantReport(ok=True, score=1.0, violations=[])
+
+    final_score = max(0.0, min(1.0, weighted_score / total_weight))
+    ok = final_score >= ok_threshold
+    return InvariantReport(ok=ok, score=final_score, violations=all_violations)
+
+
+# ---------------------------------------------------------------------------
+# Compatibility helpers (if you want the old simple API)
 # ---------------------------------------------------------------------------
 
 def try_eval_simple_math(expr: str) -> Optional[float]:
+    return _safe_eval_math_expression(expr)
+
+
+def math_invariant_check(user_query: str, llm_answer: str) -> str:
     """
-    Backwards-compatible entry point:
-    - Delegates to safe_eval_math_expression.
+    Simple wrapper around MathInvariant. If there's a math mismatch,
+    prepend a correction note; otherwise, return the answer unchanged.
     """
-    return safe_eval_math_expression(expr)
-
-
-def math_invariant_check(
-    user_query: str,
-    llm_answer: str,
-    config: MathInvariantConfig = DEFAULT_MATH_CONFIG,
-) -> str:
-    """
-    Enforce or annotate arithmetic invariants based on the user query
-    and the model's answer.
-
-    Behavior:
-    - Extract up to config.max_expressions arithmetic expressions from `user_query`.
-    - Evaluate each expression safely.
-    - Extract all numeric values from `llm_answer`.
-    - Align expressions with numbers (in order) and compare.
-    - If mismatches are found:
-        - If config.enforce_correction: return a corrected answer.
-        - Else: annotate the answer with a note about inconsistencies.
-
-    If no clear expressions or numbers are found, returns llm_answer unchanged.
-    """
-
-    exprs = extract_math_expressions(user_query, max_expressions=config.max_expressions)
-    if not exprs:
-        # maybe the entire query is just an expression like "1+1"
-        val_direct = safe_eval_math_expression(user_query)
-        if val_direct is None:
-            return llm_answer
-        exprs = [user_query.strip()]
-
-    evaluated = []
-    for expr in exprs:
-        val = safe_eval_math_expression(expr)
-        if val is not None and not math.isnan(val) and not math.isinf(val):
-            evaluated.append((expr, val))
-
-    if not evaluated:
+    inv = MathInvariant(weight=1.0, enabled=True)
+    score, violations = inv.run(user_query, llm_answer)
+    if not violations:
         return llm_answer
 
-    ans_nums = extract_numbers_from_text(llm_answer)
-    if not ans_nums:
-        # answer has no numeric content to check
-        return llm_answer
+    lines = []
+    for v in violations:
+        lines.append(f"- {v.message}")
+    violation_text = "\n".join(lines)
 
-    mismatches = []
-    corrected_fragments = []
-    first_corrected = False
-
-    for (expr, true_val), ans_val in zip(evaluated, ans_nums):
-        if approximately_equal(true_val, ans_val, config):
-            continue
-        msg = (
-            f"For the expression `{expr}`, standard arithmetic gives {true_val}, "
-            f"but the answer contains {ans_val}."
-        )
-        mismatches.append(msg)
-        if config.enforce_correction and not first_corrected:
-            first_corrected = True
-            corrected_fragments.append(
-                f"According to standard arithmetic, the correct result for `{expr}` is {true_val}."
-            )
-
-    if not mismatches:
-        return llm_answer
-
-    mismatch_text = "\n".join(mismatches)
-
-    if config.enforce_correction:
-        correction_text = "\n".join(corrected_fragments)
-        return (
-            f"{correction_text}\n\n"
-            f"The model previously answered:\n{llm_answer}\n\n"
-            f"Details about inconsistencies:\n{mismatch_text}\n"
-        )
-    else:
-        return (
-            f"{llm_answer}\n\n"
-            f"Note: There appear to be arithmetic inconsistencies.\n"
-            f"{mismatch_text}\n"
-        )
+    return (
+        f"According to basic arithmetic, there are inconsistencies.\n"
+        f"Details:\n{violation_text}\n\n"
+        f"Original answer:\n{llm_answer}"
+    )
